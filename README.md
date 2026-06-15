@@ -48,5 +48,37 @@ otp decipher alice/bob.key <envelope>
 rm -rf alice/ bob/
 ```
 
-Key bytes are consumed with each operation. Do not reuse key material or run concurrent operations against the same key file.
+Key bytes are consumed with each operation, and never reused: each message draws fresh
+bytes from the front of the key file for both the one-time pad and the one-time MAC.
+
+## Security notes
+
+**On-disk erasure of used key material is best-effort, not guaranteed.** When key bytes are
+consumed, the key file is atomically replaced with only its unconsumed tail (write a temp
+file, `fsync`, `rename`, `fsync` the directory) so a crash can never leave a torn or zeroed
+key file. Atomic replacement frees the old blocks rather than overwriting them in place —
+and on copy-on-write or flash-backed filesystems an in-place overwrite would not reliably
+erase them anyway:
+
+- **APFS** (the macOS default), **ZFS**, **btrfs**, and other copy-on-write filesystems write
+  new data to new blocks and may retain the old contents in snapshots.
+- **SSDs / flash storage** remap writes for wear leveling, so the physical cells holding
+  consumed key bytes are not necessarily erased.
+- Filesystem or Time Machine **snapshots** can preserve whole prior versions of the key file.
+
+As a result, consumed one-time-pad bytes may persist on disk until the storage layer reclaims
+them. This does not weaken a message whose key bytes were destroyed in memory, but it means
+an attacker with raw disk/snapshot access might recover not-yet-overwritten key material.
+**To keep used key material from lingering, store key files on a full-disk-encrypted volume
+or an encrypted container** (FileVault, LUKS, a VeraCrypt volume, etc.) and destroy keys by
+discarding that volume's key.
+
+**Concurrency is serialized on a single host.** Operations take an exclusive advisory lock
+(a `<key-file>.lock` sidecar) for the whole read-modify-write, so two `otp` processes on the
+same machine cannot read the same key bytes and reuse them. The lock does **not** span hosts:
+the two parties' key copies must still be advanced in lockstep, and key material must never be
+shared or reused across machines.
+
+**Plaintext on the command line is visible to other local users** (via `ps`) and is saved in
+shell history. Treat the message argument accordingly on shared systems.
 

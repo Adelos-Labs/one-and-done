@@ -55,6 +55,21 @@ func macInput(keyID string, keyLen int, ciphertext []byte) []byte {
 // a Wegman-Carter MAC tag over the ciphertext and metadata.
 // Consumes len(plaintext) + mac.KeySize bytes from the key file.
 func Encipher(keyFile, keyID string, plaintext []byte) (string, int, error) {
+	// Fail clearly — and without creating a lock sidecar — if the key file is
+	// absent or unreadable.
+	if _, err := os.Stat(keyFile); err != nil {
+		return "", 0, fmt.Errorf("error reading key file %s: %w", keyFile, err)
+	}
+
+	// Hold an exclusive lock for the whole operation so a concurrent encipher
+	// can never read the same key bytes and reuse one-time key material.
+	lock, err := keymanagement.LockKey(keyFile)
+	if err != nil {
+		return "", 0, err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	// Re-stat under the lock so keyLen reflects the file we actually consume.
 	info, err := os.Stat(keyFile)
 	if err != nil {
 		return "", 0, fmt.Errorf("error reading key file %s: %w", keyFile, err)
@@ -137,6 +152,21 @@ func Decipher(keyFile, expectedKeyID, encoded string) (plaintext []byte, remaini
 		return nil, 0, fmt.Errorf("invalid tag encoding: %w", err)
 	}
 
+	// Fail clearly — and without creating a lock sidecar — if the key file is
+	// absent or unreadable.
+	if _, err := os.Stat(keyFile); err != nil {
+		return nil, 0, fmt.Errorf("error reading key file %s: %w", keyFile, err)
+	}
+
+	// Lock before touching the key file and hold it across the peek-verify-
+	// then-consume so no concurrent operation can read the same key bytes.
+	lock, err := keymanagement.LockKey(keyFile)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer func() { _ = lock.Unlock() }()
+
+	// Re-stat under the lock so currentLen reflects the file we will consume.
 	info, err := os.Stat(keyFile)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading key file %s: %w", keyFile, err)

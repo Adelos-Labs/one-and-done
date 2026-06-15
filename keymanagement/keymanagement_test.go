@@ -7,6 +7,9 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
 	"testing"
 )
 
@@ -398,73 +401,181 @@ func TestConsumeKey_Sequential(t *testing.T) {
 	}
 }
 
-func TestSecureRewrite_RemovesFileOnPostZeroFailure(t *testing.T) {
-	// On Unix, once a writable fd is open, writes rarely fail, so we
-	// can't easily make restoreTail fail inside secureRewrite. Instead
-	// we replicate the exact sequence secureRewrite performs: open the
-	// file, zero it, sync — then close the fd so restoreTail fails,
-	// and verify the cleanup contract (file must be removed).
+// TestSecureRewrite_AtomicReplaceLeavesNoTempFiles verifies the post-consume
+// file holds exactly the unconsumed tail, keeps 0600 perms, and that the
+// temp-file-and-rename mechanism leaves no stray temp file behind.
+func TestSecureRewrite_AtomicReplaceLeavesNoTempFiles(t *testing.T) {
 	dir := t.TempDir()
-	path := filepath.Join(dir, "fail.key")
+	path := filepath.Join(dir, "atomic.key")
+	data := []byte{0x10, 0x20, 0x30, 0x40, 0x50}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	key, remaining, err := ConsumeKey(path, 2)
+	if err != nil {
+		t.Fatalf("ConsumeKey: %v", err)
+	}
+	if !bytes.Equal(key, []byte{0x10, 0x20}) {
+		t.Errorf("key = %x, want 1020", key)
+	}
+	if remaining != 3 {
+		t.Errorf("remaining = %d, want 3", remaining)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, []byte{0x30, 0x40, 0x50}) {
+		t.Errorf("tail = %x, want 304050", got)
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0600 {
+		t.Errorf("perms = %o, want 600", info.Mode().Perm())
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), ".otpkey-") {
+			t.Errorf("leftover temp file from atomic replace: %s", e.Name())
+		}
+	}
+}
+
+// TestConsumeKey_OriginalIntactOnRewriteFailure verifies the atomicity
+// guarantee: if the rewrite fails, the key file is left fully intact rather
+// than zeroed or truncated. A read-only directory forces the temp-file
+// creation inside secureRewrite to fail.
+func TestConsumeKey_OriginalIntactOnRewriteFailure(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("running as root; directory permissions do not prevent writes")
+	}
+	dir := t.TempDir()
+	path := filepath.Join(dir, "intact.key")
 	data := []byte{0x01, 0x02, 0x03, 0x04, 0x05}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
 
-	// Step 1: zero the file (same as secureRewrite lines 84-91).
-	f, err := os.OpenFile(path, os.O_WRONLY, 0600)
+	if err := os.Chmod(dir, 0500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0700) })
+
+	if _, _, err := ConsumeKey(path, 2); err == nil {
+		t.Fatal("expected ConsumeKey to fail when the key directory is read-only")
+	}
+
+	// Restore access and confirm the original key file still has every byte.
+	if err := os.Chmod(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeFull(f, make([]byte, len(data))); err != nil {
-		f.Close()
+	if !bytes.Equal(got, data) {
+		t.Errorf("key file modified after failed consume: got %x, want %x", got, data)
+	}
+}
+
+// TestLockKey_Exclusive verifies LockKey takes an exclusive lock: while held,
+// a non-blocking lock attempt on the same sidecar fails, and it succeeds again
+// once released.
+func TestLockKey_Exclusive(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "lock.key")
+	if err := os.WriteFile(path, []byte{0x01, 0x02, 0x03}, 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		t.Fatal(err)
+
+	lk, err := LockKey(path)
+	if err != nil {
+		t.Fatalf("LockKey: %v", err)
 	}
 
-	// Step 2: close the fd so restoreTail will fail on seek/write.
-	f.Close()
+	probe, err := os.OpenFile(path+".lock", os.O_RDWR, 0600)
+	if err != nil {
+		t.Fatalf("open lock file: %v", err)
+	}
+	defer probe.Close()
 
-	tail := []byte{0x04, 0x05}
-	err = restoreTail(f, path, tail)
-	if err == nil {
-		t.Fatal("expected restoreTail to fail on closed fd")
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err == nil {
+		_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+		t.Fatal("acquired lock while it was already held")
 	}
 
-	// Step 3: replicate secureRewrite's cleanup — remove the zeroed file.
-	_ = os.Remove(path)
-
-	// Verify the file is gone.
-	if _, statErr := os.Stat(path); !errors.Is(statErr, fs.ErrNotExist) {
-		t.Errorf("zeroed key file should have been removed, got err = %v", statErr)
+	if err := lk.Unlock(); err != nil {
+		t.Fatalf("Unlock: %v", err)
 	}
+	if err := syscall.Flock(int(probe.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		t.Fatalf("could not acquire lock after release: %v", err)
+	}
+	_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+}
 
-	// Verify the file was actually zeroed before removal (read it back
-	// if removal hadn't happened — we re-create the scenario to check).
+// TestLockKey_SerializesConcurrentConsume is the core safety check for #1:
+// many goroutines each lock, consume one byte, and unlock. With the lock,
+// every byte must be consumed exactly once — any duplicate means key reuse,
+// any miss means lost key material.
+func TestLockKey_SerializesConcurrentConsume(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "race.key")
+
+	const n = 64
+	data := make([]byte, n)
+	for i := range data {
+		data[i] = byte(i)
+	}
 	if err := os.WriteFile(path, data, 0600); err != nil {
 		t.Fatal(err)
 	}
-	f2, err := os.OpenFile(path, os.O_WRONLY, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := writeFull(f2, make([]byte, len(data))); err != nil {
-		f2.Close()
-		t.Fatal(err)
-	}
-	f2.Sync()
-	f2.Close()
 
-	zeroed, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	seen := make(map[byte]int)
+
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			lk, err := LockKey(path)
+			if err != nil {
+				t.Errorf("LockKey: %v", err)
+				return
+			}
+			defer lk.Unlock()
+
+			key, _, err := ConsumeKey(path, 1)
+			if err != nil {
+				t.Errorf("ConsumeKey: %v", err)
+				return
+			}
+			mu.Lock()
+			seen[key[0]]++
+			mu.Unlock()
+		}()
 	}
-	for i, b := range zeroed {
-		if b != 0 {
-			t.Errorf("byte %d = %x, want 0x00", i, b)
+	wg.Wait()
+
+	if len(seen) != n {
+		t.Fatalf("distinct bytes consumed = %d, want %d (key reuse or loss)", len(seen), n)
+	}
+	for b, c := range seen {
+		if c != 1 {
+			t.Errorf("byte %d consumed %d times, want exactly 1", b, c)
 		}
+	}
+
+	if _, err := os.Stat(path); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("expected key file removed after full consumption, got %v", err)
 	}
 }

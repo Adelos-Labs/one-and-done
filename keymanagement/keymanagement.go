@@ -7,6 +7,8 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"syscall"
 )
 
 var ErrKeyExists = errors.New("key file already exists")
@@ -42,10 +44,17 @@ func ReadKey(path string, requiredLength int) ([]byte, error) {
 	return out, nil
 }
 
-// ConsumeKey reads length bytes from the front of the key file, securely
-// overwrites the used portion on disk, and rewrites the file with only the
-// remaining bytes. Returns the consumed key material and the number of
-// bytes still available. Deletes the file when fully consumed.
+// ConsumeKey reads length bytes from the front of the key file and atomically
+// replaces the file with only the remaining bytes (see secureRewrite). Returns
+// the consumed key material and the number of bytes still available. Deletes
+// the file when fully consumed.
+//
+// ConsumeKey does not lock internally. Callers performing a read-modify-write
+// against a key file that may be accessed concurrently MUST hold the lock from
+// LockKey for the whole operation, so that the surrounding steps (for example
+// Decipher's peek-verify-then-consume) are covered by a single lock. Without
+// it, two operations can read the same key bytes and reuse one-time pad and
+// MAC key material, breaking confidentiality and authentication.
 func ConsumeKey(path string, length int) ([]byte, int, error) {
 	full, err := os.ReadFile(path)
 	if err != nil {
@@ -71,70 +80,93 @@ func ConsumeKey(path string, length int) ([]byte, int, error) {
 	return key, len(full) - length, nil
 }
 
-// secureRewrite overwrites the entire key file with zeros (flushed to disk),
-// then rewrites it with only the unconsumed tail. If the key is fully
-// consumed the file is removed.
+// secureRewrite atomically replaces the key file with only its unconsumed
+// tail. The surviving tail is written to a temporary file in the same
+// directory, flushed to disk, and then renamed over the original. A crash at
+// any point leaves the key file either fully intact (the old contents) or
+// fully updated (the new tail) — never a torn, zeroed, or truncated file. When
+// the key is fully consumed the file is removed instead.
+//
+// SECURITY NOTE: atomic replacement frees the old data blocks rather than
+// overwriting the consumed key bytes in place. On copy-on-write or flash-backed
+// filesystems (APFS, ZFS, btrfs, most SSDs) an in-place overwrite would not
+// reliably erase the old contents anyway — wear leveling and snapshots can
+// retain them — so we prioritise crash-safety over an erase the storage layer
+// cannot guarantee. Consumed key material may therefore persist in freed
+// blocks until the filesystem reclaims them. To keep used key material from
+// lingering on disk, store key files on a full-disk-encrypted or
+// encrypted-container volume. In-memory key buffers are still zeroed via clear().
 func secureRewrite(path string, full []byte, consumed int) error {
 	remaining := len(full) - consumed
 
-	// Copy the unconsumed tail before we zero the buffer.
+	// Copy the unconsumed tail before zeroing the buffer, then clear full so
+	// no key material lingers in memory regardless of which path we take.
 	tail := make([]byte, remaining)
 	copy(tail, full[consumed:])
-
-	// Clear the original buffer as soon as the tail is copied out.
-	// Every exit path below only needs tail, not full.
 	clear(full)
 
-	f, err := os.OpenFile(path, os.O_WRONLY, 0600)
-	if err != nil {
-		clear(tail)
-		return fmt.Errorf("error opening key for rewrite %s: %w", path, err)
-	}
-	defer f.Close()
-
-	// Overwrite entire file with zeros to destroy used key material on disk.
-	// len(full) is still valid after clear — only the contents are zeroed.
-	if err := writeFull(f, make([]byte, len(full))); err != nil {
-		clear(tail)
-		return fmt.Errorf("error zeroing key %s: %w", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		clear(tail)
-		return fmt.Errorf("error syncing key %s: %w", path, err)
-	}
-
-	// From this point, the file on disk is all zeros. Any failure must
-	// remove it so stale zeros are never mistaken for valid key material.
-
 	if remaining == 0 {
+		clear(tail)
 		return os.Remove(path)
 	}
 
-	// Write the unconsumed tail back from the start of the file.
-	if err := restoreTail(f, path, tail); err != nil {
+	dir := filepath.Dir(path)
+
+	tmp, err := os.CreateTemp(dir, ".otpkey-*")
+	if err != nil {
 		clear(tail)
-		_ = os.Remove(path)
-		return err
+		return fmt.Errorf("error creating temp key in %s: %w", dir, err)
+	}
+	tmpName := tmp.Name()
+
+	// Until the rename commits, any failure must close and remove the temp
+	// file and leave the original key file completely untouched.
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tmp.Close()
+			_ = os.Remove(tmpName)
+		}
+	}()
+
+	if err := tmp.Chmod(0600); err != nil {
+		clear(tail)
+		return fmt.Errorf("error setting temp key perms %s: %w", tmpName, err)
+	}
+	if err := writeFull(tmp, tail); err != nil {
+		clear(tail)
+		return fmt.Errorf("error writing temp key %s: %w", tmpName, err)
+	}
+	clear(tail)
+	if err := tmp.Sync(); err != nil {
+		return fmt.Errorf("error syncing temp key %s: %w", tmpName, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("error closing temp key %s: %w", tmpName, err)
 	}
 
-	clear(tail)
+	// Atomic replace: from here the key file is the new tail, durably.
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("error replacing key %s: %w", path, err)
+	}
+	committed = true
+
+	// Flush the directory entry so the rename survives a crash.
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("error syncing key directory %s: %w", dir, err)
+	}
 	return nil
 }
 
-func restoreTail(f *os.File, path string, tail []byte) error {
-	if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return fmt.Errorf("error seeking key %s: %w", path, err)
+// syncDir flushes a directory's metadata so a rename or unlink within it is
+// durable after a crash.
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
 	}
-	if err := writeFull(f, tail); err != nil {
-		return fmt.Errorf("error writing remaining key %s: %w", path, err)
-	}
-	if err := f.Truncate(int64(len(tail))); err != nil {
-		return fmt.Errorf("error truncating key %s: %w", path, err)
-	}
-	if err := f.Sync(); err != nil {
-		return fmt.Errorf("error syncing key %s: %w", path, err)
-	}
-	return nil
+	defer d.Close()
+	return d.Sync()
 }
 
 func WriteKey(path string, key []byte) error {
@@ -163,4 +195,42 @@ func writeFull(w io.Writer, data []byte) error {
 		return io.ErrShortWrite
 	}
 	return nil
+}
+
+// Lock is an exclusive advisory lock guarding a key file. It is coordinated
+// through a sidecar "<path>.lock" file rather than the key file itself, so the
+// key file can be atomically replaced during consumption (see secureRewrite)
+// without dropping the lock held by concurrent callers.
+type Lock struct {
+	f *os.File
+}
+
+// LockKey acquires an exclusive advisory lock for the key file at path,
+// blocking until it becomes available. The caller must hold the lock for the
+// entire read-modify-write of the key file — Encipher's consume, or Decipher's
+// peek-verify-then-consume — and release it with Unlock. Without this lock,
+// concurrent operations against the same key file can read the same key bytes
+// twice, reusing one-time pad and MAC key material and breaking security.
+func LockKey(path string) (*Lock, error) {
+	lockPath := path + ".lock"
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, fmt.Errorf("error opening key lock %s: %w", lockPath, err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("error locking key %s: %w", path, err)
+	}
+	return &Lock{f: f}, nil
+}
+
+// Unlock releases the lock. Closing the lock file descriptor releases the
+// underlying flock. Safe to call more than once; later calls are no-ops.
+func (l *Lock) Unlock() error {
+	if l == nil || l.f == nil {
+		return nil
+	}
+	f := l.f
+	l.f = nil
+	return f.Close()
 }
