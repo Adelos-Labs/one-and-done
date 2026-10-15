@@ -85,7 +85,8 @@ func ConsumeKey(path string, length int) ([]byte, int, error) {
 // directory, flushed to disk, and then renamed over the original. A crash at
 // any point leaves the key file either fully intact (the old contents) or
 // fully updated (the new tail) — never a torn, zeroed, or truncated file. When
-// the key is fully consumed the file is removed instead.
+// the key is fully consumed the file is removed instead, and the removal is
+// made durable the same way, so a crash can never resurrect a spent key file.
 //
 // SECURITY NOTE: atomic replacement frees the old data blocks rather than
 // overwriting the consumed key bytes in place. On copy-on-write or flash-backed
@@ -105,12 +106,22 @@ func secureRewrite(path string, full []byte, consumed int) error {
 	copy(tail, full[consumed:])
 	clear(full)
 
+	dir := filepath.Dir(path)
+
 	if remaining == 0 {
 		clear(tail)
-		return os.Remove(path)
+		if err := os.Remove(path); err != nil {
+			return fmt.Errorf("error removing consumed key %s: %w", path, err)
+		}
+		// Flush the directory entry so the unlink survives a crash. Without
+		// this the key file can reappear after a power loss holding its full
+		// original contents — every byte already used as one-time pad and MAC
+		// key — resurrecting spent key material instead of destroying it.
+		if err := syncDir(dir); err != nil {
+			return fmt.Errorf("error syncing key directory %s: %w", dir, err)
+		}
+		return nil
 	}
-
-	dir := filepath.Dir(path)
 
 	tmp, err := os.CreateTemp(dir, ".otpkey-*")
 	if err != nil {
@@ -160,7 +171,12 @@ func secureRewrite(path string, full []byte, consumed int) error {
 
 // syncDir flushes a directory's metadata so a rename or unlink within it is
 // durable after a crash.
-func syncDir(dir string) error {
+//
+// Indirected through a variable so tests can assert it is invoked on every path
+// that mutates the key file. Whether the flush actually survives power loss
+// cannot be checked from userspace — but a missing call can be, and that is the
+// failure mode this guards against.
+var syncDir = func(dir string) error {
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

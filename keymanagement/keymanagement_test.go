@@ -579,3 +579,115 @@ func TestLockKey_SerializesConcurrentConsume(t *testing.T) {
 		t.Errorf("expected key file removed after full consumption, got %v", err)
 	}
 }
+
+// stubSyncDir replaces the package-level syncDir for the duration of the test,
+// recording every directory it is called with. When fail is non-nil the stub
+// returns it instead of delegating to the real implementation.
+//
+// Safe because no test in this package calls t.Parallel().
+func stubSyncDir(t *testing.T, fail error) *[]string {
+	t.Helper()
+
+	orig := syncDir
+	t.Cleanup(func() { syncDir = orig })
+
+	var calls []string
+	syncDir = func(dir string) error {
+		calls = append(calls, dir)
+		if fail != nil {
+			return fail
+		}
+		return orig(dir)
+	}
+	return &calls
+}
+
+// TestSecureRewrite_FullConsumeSyncsDirectory guards the durability of the
+// unlink. Without the directory fsync a crash can resurrect the key file
+// holding its full original contents — every byte already spent as one-time pad
+// and MAC key — so removal alone is not enough.
+func TestSecureRewrite_FullConsumeSyncsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "full.key")
+	if err := WriteKey(path, []byte{0x01, 0x02}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub after setup so only ConsumeKey's calls are counted.
+	calls := stubSyncDir(t, nil)
+
+	_, remaining, err := ConsumeKey(path, 2)
+	if err != nil {
+		t.Fatalf("ConsumeKey: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("remaining = %d, want 0", remaining)
+	}
+
+	if len(*calls) != 1 || (*calls)[0] != dir {
+		t.Errorf("unlink not made durable: syncDir calls = %v, want [%s]", *calls, dir)
+	}
+}
+
+// TestSecureRewrite_PartialConsumeSyncsDirectory guards the durability of the
+// rename on the surviving-tail path.
+func TestSecureRewrite_PartialConsumeSyncsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "partial.key")
+	if err := WriteKey(path, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Stub after setup so only ConsumeKey's calls are counted.
+	calls := stubSyncDir(t, nil)
+
+	_, remaining, err := ConsumeKey(path, 2)
+	if err != nil {
+		t.Fatalf("ConsumeKey: %v", err)
+	}
+	if remaining != 4 {
+		t.Fatalf("remaining = %d, want 4", remaining)
+	}
+
+	if len(*calls) != 1 || (*calls)[0] != dir {
+		t.Errorf("rename not made durable: syncDir calls = %v, want [%s]", *calls, dir)
+	}
+}
+
+// TestConsumeKey_SyncDirFailurePropagates checks that a failed directory flush
+// is surfaced rather than swallowed, on both the unlink and the rename path, and
+// that no key material is handed out. A silent failure would report a durable
+// consume that is not durable; returning the key anyway would let the caller
+// use bytes that a crash could resurrect.
+func TestConsumeKey_SyncDirFailurePropagates(t *testing.T) {
+	sentinel := errors.New("boom")
+
+	tests := []struct {
+		name    string
+		key     []byte
+		consume int
+	}{
+		{name: "full consumption (unlink path)", key: []byte{0x01, 0x02}, consume: 2},
+		{name: "partial consumption (rename path)", key: []byte{0x01, 0x02, 0x03}, consume: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "sync.key")
+			if err := WriteKey(path, tt.key); err != nil {
+				t.Fatal(err)
+			}
+
+			stubSyncDir(t, sentinel)
+
+			key, _, err := ConsumeKey(path, tt.consume)
+			if !errors.Is(err, sentinel) {
+				t.Errorf("ConsumeKey error = %v, want it to wrap %v", err, sentinel)
+			}
+			if key != nil {
+				t.Errorf("ConsumeKey returned key material %x despite failed flush, want nil", key)
+			}
+		})
+	}
+}
