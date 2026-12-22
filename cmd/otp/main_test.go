@@ -68,7 +68,9 @@ func TestCLI_MissingArgs(t *testing.T) {
 func TestCLI_PartialArgs(t *testing.T) {
 	bin := buildBinary(t)
 
-	for _, cmd := range []string{"encipher", "decipher", "genkey"} {
+	// encipher is absent: with only a key file it reads the message from stdin
+	// (see TestCLI_EncipherFromStdin).
+	for _, cmd := range []string{"decipher", "genkey"} {
 		out, err := exec.Command(bin, cmd, "only-one-arg").CombinedOutput()
 		if err == nil {
 			t.Errorf("otp %s with one arg should fail", cmd)
@@ -77,6 +79,86 @@ func TestCLI_PartialArgs(t *testing.T) {
 		if !strings.Contains(string(out), "Usage:") {
 			t.Errorf("otp %s: expected help text on partial args, got %q", cmd, out)
 		}
+	}
+}
+
+// TestCLI_EncipherFromStdin verifies the message can be supplied on stdin —
+// keeping it out of argv (visible to other users via ps) and shell history —
+// when the message argument is omitted or is "-". One trailing newline is
+// stripped so `echo msg | otp encipher key` matches `otp encipher key msg`.
+func TestCLI_EncipherFromStdin(t *testing.T) {
+	bin := buildBinary(t)
+	const message = "hello from stdin"
+
+	for name, extraArgs := range map[string][]string{"omitted": nil, "dash": {"-"}} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			senderKey := filepath.Join(dir, "sender", "shared.key")
+			receiverKey := filepath.Join(dir, "receiver", "shared.key")
+			os.MkdirAll(filepath.Dir(senderKey), 0700)
+			os.MkdirAll(filepath.Dir(receiverKey), 0700)
+
+			if out, err := exec.Command(bin, "genkey", senderKey, "128").CombinedOutput(); err != nil {
+				t.Fatalf("genkey: %v\n%s", err, out)
+			}
+			keyData, err := os.ReadFile(senderKey)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(receiverKey, keyData, 0600); err != nil {
+				t.Fatal(err)
+			}
+
+			enc := exec.Command(bin, append([]string{"encipher", senderKey}, extraArgs...)...)
+			enc.Stdin = strings.NewReader(message + "\n")
+			var encOut, encErr bytes.Buffer
+			enc.Stdout, enc.Stderr = &encOut, &encErr
+			if err := enc.Run(); err != nil {
+				t.Fatalf("encipher: %v\n%s", err, encErr.String())
+			}
+
+			dec, err := exec.Command(bin, "decipher", receiverKey, strings.TrimSpace(encOut.String())).Output()
+			if err != nil {
+				t.Fatalf("decipher: %v", err)
+			}
+			if got, want := string(dec), message+"\n"; got != want {
+				t.Errorf("deciphered %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// TestCLI_EncipherEmptyStdinKeepsKey verifies an empty message on stdin is
+// rejected before any key material is consumed, so a mistaken invocation
+// (e.g. a script with nothing piped in) does not burn key bytes.
+func TestCLI_EncipherEmptyStdinKeepsKey(t *testing.T) {
+	bin := buildBinary(t)
+
+	for name, stdin := range map[string]string{"empty": "", "newline only": "\n"} {
+		t.Run(name, func(t *testing.T) {
+			keyFile := filepath.Join(t.TempDir(), "k.key")
+			if out, err := exec.Command(bin, "genkey", keyFile, "64").CombinedOutput(); err != nil {
+				t.Fatalf("genkey: %v\n%s", err, out)
+			}
+
+			cmd := exec.Command(bin, "encipher", keyFile)
+			cmd.Stdin = strings.NewReader(stdin)
+			out, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("expected failure on empty stdin, got success:\n%s", out)
+			}
+			if !strings.Contains(string(out), "no message") {
+				t.Errorf("expected a no-message error, got %q", out)
+			}
+
+			info, err := os.Stat(keyFile)
+			if err != nil {
+				t.Fatalf("key file missing after rejected encipher: %v", err)
+			}
+			if info.Size() != 64 {
+				t.Errorf("key file is %d bytes after rejected encipher, want 64 (no key consumed)", info.Size())
+			}
+		})
 	}
 }
 

@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,8 +24,8 @@ func main() {
 	case "help", "-h", "--help":
 		cliutil.PrintHelp()
 	case "encipher":
-		cliutil.RequireMinArgs(os.Args, 4, "missing arguments for encipher\n\n"+cliutil.HelpText())
-		encipher(os.Args[2], os.Args[3])
+		cliutil.RequireMinArgs(os.Args, 3, "missing arguments for encipher\n\n"+cliutil.HelpText())
+		encipher(os.Args[2], os.Args[3:])
 	case "decipher":
 		cliutil.RequireMinArgs(os.Args, 4, "missing arguments for decipher\n\n"+cliutil.HelpText())
 		decipher(os.Args[2], os.Args[3])
@@ -35,16 +37,47 @@ func main() {
 	}
 }
 
-func encipher(keyFile, msg string) {
+func encipher(keyFile string, msgArgs []string) {
+	msg := readMessage(msgArgs)
+	defer clear(msg)
+
 	keyID := filepath.Base(keyFile)
 
-	envelope, remaining, err := metadata.Encipher(keyFile, keyID, []byte(msg))
+	envelope, remaining, err := metadata.Encipher(keyFile, keyID, msg)
 	if err != nil {
 		cliutil.Die("%v", err)
 	}
 
 	fmt.Println(envelope)
 	printKeyStatus(keyFile, remaining)
+}
+
+// readMessage returns the message to encipher: the argument if one was given,
+// otherwise (or for "-") stdin. Reading stdin keeps the plaintext out of argv,
+// where other local users can see it via ps, and out of shell history.
+func readMessage(args []string) []byte {
+	if len(args) > 0 && args[0] != "-" {
+		return []byte(args[0])
+	}
+
+	if info, err := os.Stdin.Stat(); err == nil && info.Mode()&os.ModeCharDevice != 0 {
+		fmt.Fprintln(os.Stderr, "Enter message, then press Ctrl-D:")
+	}
+	msg, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		cliutil.Die("error reading message from stdin: %v", err)
+	}
+
+	// Strip one trailing newline so `echo msg | otp encipher key` enciphers the
+	// same bytes as `otp encipher key msg`.
+	msg = bytes.TrimSuffix(msg, []byte("\n"))
+
+	// Refuse before touching the key file, so an accidental empty stdin does
+	// not burn key bytes on an empty message.
+	if len(msg) == 0 {
+		cliutil.Die("no message on stdin; nothing enciphered, no key bytes used")
+	}
+	return msg
 }
 
 func decipher(keyFile, envelope string) {

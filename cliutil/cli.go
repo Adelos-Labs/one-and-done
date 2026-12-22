@@ -8,13 +8,16 @@ import (
 const helpText = `Usage:
   otp help
   otp genkey <key-file> <length-in-bytes>
-  otp encipher <key-file> <message>
+  otp encipher <key-file> [message]
   otp decipher <key-file> <envelope>
 
 Commands:
   help       Show this help text
   genkey     Generate a random key and write it to the given key file
-  encipher   Encrypt a message and print a base64-encoded envelope
+  encipher   Encrypt a message and print a base64-encoded envelope. If the
+             message is omitted or is "-", it is read from stdin (one
+             trailing newline stripped), keeping it out of ps output and
+             shell history
   decipher   Decrypt an envelope and print the plaintext
 
 The envelope is a base64-encoded JSON blob containing the ciphertext,
