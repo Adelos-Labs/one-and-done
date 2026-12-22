@@ -14,6 +14,12 @@ const (
 // gfMul multiplies two elements in GF(2^128) using the GHASH convention:
 // bits are numbered from the most-significant end and reduction uses the
 // irreducible polynomial x^128 + x^7 + x^2 + x + 1.
+//
+// Runs in constant time: both operands derive from the secret hash key r, so
+// instead of branching on their bits it turns each bit into an all-ones or
+// all-zeros mask (-bit) and applies the conditional XOR unconditionally. A
+// branch would let timing leak bits of r — which matters because the receiver
+// recomputes the tag under the same r on every verification attempt.
 func gfMul(a, b [2]uint64) [2]uint64 {
 	var z [2]uint64 // accumulator
 	v := b          // shifted copy of b
@@ -24,10 +30,10 @@ func gfMul(a, b [2]uint64) [2]uint64 {
 		word := i / 64
 		bit := uint(63 - (i % 64))
 
-		if (a[word]>>bit)&1 == 1 {
-			z[0] ^= v[0]
-			z[1] ^= v[1]
-		}
+		// z ^= v if this bit of a is set.
+		mask := -((a[word] >> bit) & 1)
+		z[0] ^= v[0] & mask
+		z[1] ^= v[1] & mask
 
 		// Shift v right by 1 (MSB→LSB direction in the GHASH sense).
 		lsb := v[1] & 1
@@ -36,9 +42,7 @@ func gfMul(a, b [2]uint64) [2]uint64 {
 
 		// If the bit shifted out was 1, reduce by the polynomial.
 		// x^128 + x^7 + x^2 + x + 1 → 0xE1 in the high byte.
-		if lsb == 1 {
-			v[0] ^= 0xE100000000000000
-		}
+		v[0] ^= 0xE100000000000000 & -lsb
 	}
 	return z
 }
