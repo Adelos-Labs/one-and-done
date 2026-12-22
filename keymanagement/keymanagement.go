@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"syscall"
+	"time"
 )
 
 var ErrKeyExists = errors.New("key file already exists")
@@ -213,6 +214,15 @@ func writeFull(w io.Writer, data []byte) error {
 	return nil
 }
 
+// ErrKeyLocked is returned by LockKey when another process holds the key's
+// lock for longer than lockTimeout.
+var ErrKeyLocked = errors.New("key file is locked by another process")
+
+// lockTimeout bounds how long LockKey waits for a held lock. A real
+// encipher/decipher holds it for milliseconds, so reaching this means the
+// holder is stuck or something else is holding the sidecar.
+var lockTimeout = 10 * time.Second
+
 // Lock is an exclusive advisory lock guarding a key file. It is coordinated
 // through a sidecar "<path>.lock" file rather than the key file itself, so the
 // key file can be atomically replaced during consumption (see secureRewrite)
@@ -222,22 +232,39 @@ type Lock struct {
 }
 
 // LockKey acquires an exclusive advisory lock for the key file at path,
-// blocking until it becomes available. The caller must hold the lock for the
-// entire read-modify-write of the key file — Encipher's consume, or Decipher's
-// peek-verify-then-consume — and release it with Unlock. Without this lock,
-// concurrent operations against the same key file can read the same key bytes
-// twice, reusing one-time pad and MAC key material and breaking security.
+// waiting up to lockTimeout for a current holder to release it; past that it
+// returns ErrKeyLocked rather than hanging. The caller must hold the lock for
+// the entire read-modify-write of the key file — Encipher's consume, or
+// Decipher's peek-verify-then-consume — and release it with Unlock. Without
+// this lock, concurrent operations against the same key file can read the same
+// key bytes twice, reusing one-time pad and MAC key material and breaking
+// security.
 func LockKey(path string) (*Lock, error) {
 	lockPath := path + ".lock"
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {
 		return nil, fmt.Errorf("error opening key lock %s: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("error locking key %s: %w", path, err)
+
+	// Poll with a non-blocking flock: flock has no native timeout, and a
+	// blocking LOCK_EX would hang forever behind a stuck holder.
+	const retryInterval = 50 * time.Millisecond
+	deadline := time.Now().Add(lockTimeout)
+	for {
+		err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+		if err == nil {
+			return &Lock{f: f}, nil
+		}
+		if !errors.Is(err, syscall.EWOULDBLOCK) && !errors.Is(err, syscall.EINTR) {
+			_ = f.Close()
+			return nil, fmt.Errorf("error locking key %s: %w", path, err)
+		}
+		if !time.Now().Before(deadline) {
+			_ = f.Close()
+			return nil, fmt.Errorf("%w: %s (gave up after %s waiting on %s)", ErrKeyLocked, path, lockTimeout, lockPath)
+		}
+		time.Sleep(retryInterval)
 	}
-	return &Lock{f: f}, nil
 }
 
 // Unlock releases the lock. Closing the lock file descriptor releases the

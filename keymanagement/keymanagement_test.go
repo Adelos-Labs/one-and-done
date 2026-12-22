@@ -11,6 +11,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 )
 
 type shortWriter struct {
@@ -520,6 +521,47 @@ func TestLockKey_Exclusive(t *testing.T) {
 		t.Fatalf("could not acquire lock after release: %v", err)
 	}
 	_ = syscall.Flock(int(probe.Fd()), syscall.LOCK_UN)
+}
+
+// TestLockKey_TimesOutWhenHeld verifies LockKey gives up with ErrKeyLocked
+// rather than blocking forever when the holder never releases the lock.
+func TestLockKey_TimesOutWhenHeld(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "held.key")
+	if err := os.WriteFile(path, []byte{0x01}, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	held, err := LockKey(path)
+	if err != nil {
+		t.Fatalf("LockKey: %v", err)
+	}
+	defer held.Unlock()
+
+	orig := lockTimeout
+	lockTimeout = 200 * time.Millisecond
+	t.Cleanup(func() { lockTimeout = orig })
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() {
+		lk, err := LockKey(path)
+		if err == nil {
+			_ = lk.Unlock()
+		}
+		done <- err
+	}()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrKeyLocked) {
+			t.Fatalf("LockKey on held lock: got %v, want ErrKeyLocked", err)
+		}
+		if elapsed := time.Since(start); elapsed < 200*time.Millisecond {
+			t.Errorf("gave up after %v, before the 200ms timeout", elapsed)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("LockKey blocked instead of timing out")
+	}
 }
 
 // TestLockKey_SerializesConcurrentConsume is the core safety check for #1:
