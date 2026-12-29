@@ -23,8 +23,7 @@ Commands:
 The envelope is a base64-encoded JSON blob containing the ciphertext,
 key ID (derived from the key file name), and key length (for ordering).
 
-Key bytes are consumed after each encipher/decipher operation. Do not run
-multiple operations against the same key file concurrently.
+Key bytes are consumed after each encipher/decipher operation.
 `
 
 func Die(format string, args ...any) {

@@ -99,5 +99,8 @@ the two parties' key copies must still be advanced in lockstep, and key material
 shared or reused across machines.
 
 **Plaintext on the command line is visible to other local users** (via `ps`) and is saved in
-shell history. Treat the message argument accordingly on shared systems.
+shell history. To avoid both, leave the message out (or pass `-`) and `otp encipher` reads it
+from stdin instead: run `otp encipher alice/alice.key` and type the message at the prompt, or
+redirect a file with `otp encipher alice/alice.key < message.txt`. Piping from `echo` still
+saves the message in shell history.
 
