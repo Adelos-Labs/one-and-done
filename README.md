@@ -2,9 +2,9 @@
 
 A practical [one-time pad](https://en.wikipedia.org/wiki/One-time_pad) implementation providing:
 
-- [Information-theoretic security](https://en.wikipedia.org/wiki/Information-theoretic_security)
+- [Information-theoretic security](https://en.wikipedia.org/wiki/Information-theoretic_security), given truly random key material (see [Security notes](#security-notes))
 - A Carter-Wegman Message Authentication Code (MAC) to verify the message hasn't been tampered with or forged without compromising information-theoretic security (you can read on the underlying maths [here](https://eng.libretexts.org/Under_Construction/Book%3A_The_Joy_of_Cryptography_(Rosulek)/13%3A_Authenticated_Encryption_and_AEAD/13.03%3A_Carter-Wegman_MACs))
-- Metadata to support seamless key transitions and out-of-order messages
+- Metadata that binds each message to its key file and position, so a message for the wrong key or delivered out of order is rejected before any key material is consumed
 
 ## Install
 
@@ -57,6 +57,20 @@ the old binary before upgrading: skipping one leaves the two key files out of st
 messages will be rejected.
 
 ## Security notes
+
+**Key generation uses the operating system's CSPRNG.** `otp genkey` draws key bytes from Go's
+`crypto/rand`, a cryptographically secure pseudorandom generator seeded by the OS. It is
+extremely strong, but it is still an algorithm: strictly, a pad generated this way is only as
+secure as that generator, which makes the guarantee computational rather than
+information-theoretic. The information-theoretic guarantee holds only if the key bytes are
+truly random.
+
+**Messages must be deciphered in order, and a lost message blocks the ones after it.** Keep
+each envelope until the recipient confirms they have deciphered it. If one goes missing,
+resend that same envelope: enciphering the message again uses later key bytes, so it will
+also be rejected. If the original envelope is gone, switch to a new key. Never trim a key
+file to match the length in a "key length mismatch" error: that length comes from an
+unverified message, and trusting it can let an attacker forge messages.
 
 **On-disk erasure of used key material is best-effort, not guaranteed.** When key bytes are
 consumed, the key file is atomically replaced with only its unconsumed tail (write a temp
