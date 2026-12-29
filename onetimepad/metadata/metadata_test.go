@@ -2,6 +2,7 @@ package metadata_test
 
 import (
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -90,8 +91,8 @@ func TestEnvelopeFormat(t *testing.T) {
 	if parsed["k_id"] != "my-key" {
 		t.Errorf("k_id = %v, want %q", parsed["k_id"], "my-key")
 	}
-	if parsed["v"] != float64(1) {
-		t.Errorf("v = %v, want 1", parsed["v"])
+	if parsed["v"] != float64(2) {
+		t.Errorf("v = %v, want 2", parsed["v"])
 	}
 	if parsed["k_len"] != float64(keySize) {
 		t.Errorf("k_len = %v, want %d", parsed["k_len"], keySize)
@@ -100,6 +101,85 @@ func TestEnvelopeFormat(t *testing.T) {
 		if _, ok := parsed[field]; !ok {
 			t.Errorf("envelope missing %q field", field)
 		}
+	}
+}
+
+func TestKnownPlaintextCannotForgeShorterMessage(t *testing.T) {
+	dir := t.TempDir()
+	senderKey := writeTestKey(t, dir, "sender.key", keySize)
+	receiverKey := filepath.Join(dir, "receiver.key")
+	copyFile(t, senderKey, receiverKey)
+
+	// A known long message reveals its pad bytes. Under the old layout, bytes
+	// recovered at offsets [64:96] also served as the MAC key for a 64-byte
+	// forgery. In v2 the actual MAC key stays in the separate [0:32] region.
+	knownPlaintext := []byte(strings.Repeat("K", 100))
+	knownEnvelope, _, err := metadata.Encipher(senderKey, "k", knownPlaintext)
+	if err != nil {
+		t.Fatalf("Encipher known message: %v", err)
+	}
+	knownJSON, err := base64.StdEncoding.DecodeString(knownEnvelope)
+	if err != nil {
+		t.Fatalf("decode known envelope: %v", err)
+	}
+	var known map[string]any
+	if err := json.Unmarshal(knownJSON, &known); err != nil {
+		t.Fatalf("parse known envelope: %v", err)
+	}
+	knownCiphertext, err := base64.StdEncoding.DecodeString(known["m"].(string))
+	if err != nil {
+		t.Fatalf("decode known ciphertext: %v", err)
+	}
+	knownPad := make([]byte, len(knownCiphertext))
+	for i := range knownPad {
+		knownPad[i] = knownCiphertext[i] ^ knownPlaintext[i]
+	}
+
+	chosenPlaintext := []byte(strings.Repeat("A", 64))
+	forgedCiphertext := make([]byte, len(chosenPlaintext))
+	for i := range forgedCiphertext {
+		forgedCiphertext[i] = chosenPlaintext[i] ^ knownPad[i]
+	}
+
+	// Build the tag exactly as the old offset scheme allowed: treat recovered
+	// pad bytes as the MAC key at the forged ciphertext's length.
+	legacyMACKey := knownPad[64:96]
+	macInput := make([]byte, 0, 25+len("k")+len(forgedCiphertext))
+	macInput = append(macInput, 2)
+	macInput = binary.BigEndian.AppendUint64(macInput, uint64(len("k")))
+	macInput = append(macInput, "k"...)
+	macInput = binary.BigEndian.AppendUint64(macInput, uint64(keySize))
+	macInput = binary.BigEndian.AppendUint64(macInput, uint64(len(forgedCiphertext)))
+	macInput = append(macInput, forgedCiphertext...)
+	tag, err := mac.Tag(legacyMACKey, macInput)
+	if err != nil {
+		t.Fatalf("tag forged message: %v", err)
+	}
+	forgedJSON, err := json.Marshal(map[string]any{
+		"v":     2,
+		"m":     base64.StdEncoding.EncodeToString(forgedCiphertext),
+		"k_id":  "k",
+		"k_len": keySize,
+		"tag":   base64.StdEncoding.EncodeToString(tag),
+	})
+	if err != nil {
+		t.Fatalf("marshal forged envelope: %v", err)
+	}
+	forgedEnvelope := base64.StdEncoding.EncodeToString(forgedJSON)
+
+	_, _, err = metadata.Decipher(receiverKey, "k", forgedEnvelope)
+	if err == nil {
+		t.Fatal("known plaintext pad bytes must not authenticate a shorter forged message")
+	}
+	if !strings.Contains(err.Error(), "authentication failed") {
+		t.Fatalf("expected authentication failure, got: %v", err)
+	}
+	info, err := os.Stat(receiverKey)
+	if err != nil {
+		t.Fatalf("stat receiver key: %v", err)
+	}
+	if info.Size() != keySize {
+		t.Errorf("receiver key size = %d, want %d (forgery consumed key)", info.Size(), keySize)
 	}
 }
 
@@ -344,7 +424,7 @@ func TestDecipherMissingOrEmptyKeyID(t *testing.T) {
 	}
 
 	// Envelope with k_id omitted entirely.
-	env := makeEnvelope(`{"v":1,"m":"aGk=","k_len":16,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`)
+	env := makeEnvelope(`{"v":2,"m":"aGk=","k_len":16,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`)
 	_, _, err := metadata.Decipher(keyFile, "test.key", env)
 	if err == nil {
 		t.Error("expected error for missing k_id")
@@ -354,7 +434,7 @@ func TestDecipherMissingOrEmptyKeyID(t *testing.T) {
 	}
 
 	// Envelope with k_id set to empty string.
-	env = makeEnvelope(`{"v":1,"m":"aGk=","k_id":"","k_len":16,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`)
+	env = makeEnvelope(`{"v":2,"m":"aGk=","k_id":"","k_len":16,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`)
 	_, _, err = metadata.Decipher(keyFile, "test.key", env)
 	if err == nil {
 		t.Error("expected error for empty k_id")
@@ -429,11 +509,11 @@ func TestDecipherVersionMismatch(t *testing.T) {
 		t.Fatalf("Encipher: %v", err)
 	}
 
-	// Decode envelope, change version to 2, re-encode.
+	// Decode envelope, change version to 1, re-encode.
 	jsonBytes, _ := base64.StdEncoding.DecodeString(envelope)
 	var parsed map[string]any
 	json.Unmarshal(jsonBytes, &parsed)
-	parsed["v"] = float64(2)
+	parsed["v"] = float64(1)
 	tampered, _ := json.Marshal(parsed)
 	tamperedEnv := base64.StdEncoding.EncodeToString(tampered)
 
@@ -457,7 +537,7 @@ func TestDecipherCorruptedMessageField(t *testing.T) {
 	keyFile := writeTestKey(t, dir, "test.key", keySize)
 
 	// Envelope with correct k_id but m is not valid base64.
-	raw := `{"v":1,"m":"!!!not-base64!!!","k_id":"test.key","k_len":256,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`
+	raw := `{"v":2,"m":"!!!not-base64!!!","k_id":"test.key","k_len":256,"tag":"AAAAAAAAAAAAAAAAAAAAAA=="}`
 	env := base64.StdEncoding.EncodeToString([]byte(raw))
 
 	_, _, err := metadata.Decipher(keyFile, "test.key", env)

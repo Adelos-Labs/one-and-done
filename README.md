@@ -50,6 +50,11 @@ rm -rf alice/ bob/
 
 Key bytes are consumed with each operation, and never reused: each message draws fresh
 bytes from the front of the key file for both the one-time pad and the one-time MAC.
+Envelope format v2 reserves the first 32 bytes of each consumed segment for the MAC key
+and uses the following bytes for the pad. V1 envelopes use the old layout and cannot be
+deciphered by v2, so both parties need the v2 binary. Decipher any pending v1 envelopes with
+the old binary before upgrading: skipping one leaves the two key files out of step, and later
+messages will be rejected.
 
 ## Security notes
 

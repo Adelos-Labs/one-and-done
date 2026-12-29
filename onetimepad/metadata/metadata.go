@@ -12,10 +12,9 @@ import (
 	"github.com/adelos-labs/one-and-done/onetimepad/message"
 )
 
-// envelopeVersion is the on-wire envelope format version. Checked before
-// any cryptographic operations so that future format changes produce a
-// clear error rather than an opaque MAC failure.
-const envelopeVersion = 1
+// formatVersion is the on-wire envelope and MAC-input format version. It is
+// checked before cryptographic operations so incompatible formats fail clearly.
+const formatVersion = 2
 
 type envelope struct {
 	Version int    `json:"v"`
@@ -29,15 +28,13 @@ type envelope struct {
 // by the MAC:
 //
 //	version (1 byte) || keyIDLen (8-byte BE) || keyID || keyLen (8-byte BE) || ciphertextLen (8-byte BE) || ciphertext
-const macVersion = 0x01
-
 func macInput(keyID string, keyLen int, ciphertext []byte) []byte {
 	idBytes := []byte(keyID)
 
 	// 1 + 8 + len(idBytes) + 8 + 8 + len(ciphertext)
 	out := make([]byte, 0, 25+len(idBytes)+len(ciphertext))
 
-	out = append(out, macVersion)
+	out = append(out, formatVersion)
 
 	out = binary.BigEndian.AppendUint64(out, uint64(len(idBytes)))
 	out = append(out, idBytes...)
@@ -83,8 +80,10 @@ func Encipher(keyFile, keyID string, plaintext []byte) (string, int, error) {
 	}
 	defer clear(key)
 
-	encKey := key[:len(plaintext)]
-	macKey := key[len(plaintext):]
+	// Keep the MAC key at a fixed offset, independent of message length. The
+	// remaining key bytes are the one-time pad for this message.
+	macKey := key[:mac.KeySize]
+	encKey := key[mac.KeySize:]
 
 	ciphertext, err := message.Encipher(plaintext, encKey)
 	if err != nil {
@@ -97,7 +96,7 @@ func Encipher(keyFile, keyID string, plaintext []byte) (string, int, error) {
 	}
 
 	env := envelope{
-		Version: envelopeVersion,
+		Version: formatVersion,
 		Message: base64.StdEncoding.EncodeToString(ciphertext),
 		KeyID:   keyID,
 		KeyLen:  keyLen,
@@ -128,10 +127,10 @@ func Decipher(keyFile, expectedKeyID, encoded string) (plaintext []byte, remaini
 		return nil, 0, fmt.Errorf("invalid envelope format: %w", err)
 	}
 
-	if env.Version != envelopeVersion {
+	if env.Version != formatVersion {
 		return nil, 0, fmt.Errorf(
 			"unsupported envelope version: got %d, expected %d",
-			env.Version, envelopeVersion,
+			env.Version, formatVersion,
 		)
 	}
 
@@ -186,7 +185,7 @@ func Decipher(keyFile, expectedKeyID, encoded string) (plaintext []byte, remaini
 	if err != nil {
 		return nil, 0, err
 	}
-	macKey := peekKey[len(ciphertext):]
+	macKey := peekKey[:mac.KeySize]
 
 	ok, err := mac.Verify(macKey, macInput(env.KeyID, env.KeyLen, ciphertext), tag)
 	clear(peekKey)
@@ -204,7 +203,7 @@ func Decipher(keyFile, expectedKeyID, encoded string) (plaintext []byte, remaini
 	}
 	defer clear(key)
 
-	plaintext, err = message.Decipher(ciphertext, key[:len(ciphertext)])
+	plaintext, err = message.Decipher(ciphertext, key[mac.KeySize:])
 	if err != nil {
 		return nil, 0, err
 	}
