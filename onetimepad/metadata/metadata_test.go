@@ -554,3 +554,57 @@ func TestDecipherCorruptedMessageField(t *testing.T) {
 		t.Errorf("key file size = %d, want %d", info.Size(), keySize)
 	}
 }
+
+// TestSymlinkedKeyDoesNotReuseKeyMaterial enciphers once through a symlink and
+// once through the real path. If both used the same key bytes, the receiver's
+// key would be out of step and reject the second message.
+func TestSymlinkedKeyDoesNotReuseKeyMaterial(t *testing.T) {
+	dir := t.TempDir()
+	senderKey := writeTestKey(t, dir, "sender.key", keySize)
+	senderLink := filepath.Join(dir, "link.key")
+	receiverKey := filepath.Join(dir, "receiver.key")
+	copyFile(t, senderKey, receiverKey)
+	if err := os.Symlink(senderKey, senderLink); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+
+	for _, m := range []struct{ keyFile, text string }{
+		{senderLink, "via link"},
+		{senderKey, "via real path"},
+	} {
+		env, _, err := metadata.Encipher(m.keyFile, "k", []byte(m.text))
+		if err != nil {
+			t.Fatalf("Encipher %s: %v", m.text, err)
+		}
+		pt, _, err := metadata.Decipher(receiverKey, "k", env)
+		if err != nil {
+			t.Fatalf("Decipher %s: %v", m.text, err)
+		}
+		if string(pt) != m.text {
+			t.Errorf("got %q, want %q", pt, m.text)
+		}
+	}
+}
+
+func TestHardLinkedKeyRefused(t *testing.T) {
+	dir := t.TempDir()
+	keyFile := writeTestKey(t, dir, "sender.key", keySize)
+	if err := os.Link(keyFile, filepath.Join(dir, "other.key")); err != nil {
+		t.Fatalf("Link: %v", err)
+	}
+
+	_, _, err := metadata.Encipher(keyFile, "k", []byte("secret"))
+	if err == nil {
+		t.Fatal("expected error for hard-linked key file")
+	}
+	if !strings.Contains(err.Error(), "hard link") {
+		t.Errorf("expected hard link error, got: %v", err)
+	}
+	info, err := os.Stat(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Size() != keySize {
+		t.Errorf("key file size = %d, want %d (key consumed)", info.Size(), keySize)
+	}
+}

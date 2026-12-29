@@ -96,7 +96,9 @@ discarding that volume's key.
 (a `<key-file>.lock` sidecar) for the whole read-modify-write, so two `otp` processes on the
 same machine cannot read the same key bytes and reuse them. The lock does **not** span hosts:
 the two parties' key copies must still be advanced in lockstep, and key material must never be
-shared or reused across machines.
+shared or reused across machines. A symlinked key file is resolved to the real file before it
+is locked and consumed. A key file with more than one hard link is refused, because its used
+bytes would remain under the other names.
 
 **Plaintext on the command line is visible to other local users** (via `ps`) and is saved in
 shell history. To avoid both, leave the message out (or pass `-`) and `otp encipher` reads it

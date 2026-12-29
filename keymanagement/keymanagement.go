@@ -45,10 +45,36 @@ func ReadKey(path string, requiredLength int) ([]byte, error) {
 	return out, nil
 }
 
+// resolveKeyPath returns the path of the real key file behind path, following
+// symlinks, and refuses a file that has more than one hard link.
+//
+// Consuming a key renames a new file over its path (see secureRewrite). Renaming
+// over a symlink would replace the link and leave the consumed bytes in the real
+// file; renaming over one hard link would leave them under the other names.
+// Either way a later operation could reuse one-time key material.
+func resolveKeyPath(path string) (string, error) {
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", fmt.Errorf("error resolving key file %s: %w", path, err)
+	}
+	info, err := os.Stat(realPath)
+	if err != nil {
+		return "", fmt.Errorf("error reading key file %s: %w", path, err)
+	}
+	if st, ok := info.Sys().(*syscall.Stat_t); ok && st.Nlink > 1 {
+		return "", fmt.Errorf(
+			"key file %s has more than one hard link: consumed key bytes would remain under its other names",
+			path,
+		)
+	}
+	return realPath, nil
+}
+
 // ConsumeKey reads length bytes from the front of the key file and atomically
 // replaces the file with only the remaining bytes (see secureRewrite). Returns
 // the consumed key material and the number of bytes still available. Deletes
-// the file when fully consumed.
+// the file when fully consumed. A symlink is followed, so the real key file is
+// the one replaced; a key file with several hard links is refused.
 //
 // ConsumeKey does not lock internally. Callers performing a read-modify-write
 // against a key file that may be accessed concurrently MUST hold the lock from
@@ -57,6 +83,11 @@ func ReadKey(path string, requiredLength int) ([]byte, error) {
 // it, two operations can read the same key bytes and reuse one-time pad and
 // MAC key material, breaking confidentiality and authentication.
 func ConsumeKey(path string, length int) ([]byte, int, error) {
+	path, err := resolveKeyPath(path)
+	if err != nil {
+		return nil, 0, err
+	}
+
 	full, err := os.ReadFile(path)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error reading %s: %w", path, err)
@@ -239,7 +270,15 @@ type Lock struct {
 // this lock, concurrent operations against the same key file can read the same
 // key bytes twice, reusing one-time pad and MAC key material and breaking
 // security.
+//
+// The lock is taken on the real key file, so a key and a symlink to it share
+// one lock.
 func LockKey(path string) (*Lock, error) {
+	path, err := resolveKeyPath(path)
+	if err != nil {
+		return nil, err
+	}
+
 	lockPath := path + ".lock"
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0600)
 	if err != nil {

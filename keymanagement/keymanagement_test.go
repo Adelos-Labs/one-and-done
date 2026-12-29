@@ -649,7 +649,11 @@ func stubSyncDir(t *testing.T, fail error) *[]string {
 // holding its full original contents — every byte already spent as one-time pad
 // and MAC key — so removal alone is not enough.
 func TestSecureRewrite_FullConsumeSyncsDirectory(t *testing.T) {
-	dir := t.TempDir()
+	// ConsumeKey syncs the real directory; on macOS TempDir is behind a symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "full.key")
 	if err := WriteKey(path, []byte{0x01, 0x02}); err != nil {
 		t.Fatal(err)
@@ -674,7 +678,11 @@ func TestSecureRewrite_FullConsumeSyncsDirectory(t *testing.T) {
 // TestSecureRewrite_PartialConsumeSyncsDirectory guards the durability of the
 // rename on the surviving-tail path.
 func TestSecureRewrite_PartialConsumeSyncsDirectory(t *testing.T) {
-	dir := t.TempDir()
+	// ConsumeKey syncs the real directory; on macOS TempDir is behind a symlink.
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "partial.key")
 	if err := WriteKey(path, []byte{0x01, 0x02, 0x03, 0x04, 0x05, 0x06}); err != nil {
 		t.Fatal(err)
@@ -731,5 +739,99 @@ func TestConsumeKey_SyncDirFailurePropagates(t *testing.T) {
 				t.Errorf("ConsumeKey returned key material %x despite failed flush, want nil", key)
 			}
 		})
+	}
+}
+
+// writeLinkedKey writes a key file and links to it with link (os.Symlink or
+// os.Link), returning both paths.
+func writeLinkedKey(t *testing.T, data []byte, link func(oldname, newname string) error) (realPath, linkPath string) {
+	t.Helper()
+	dir := t.TempDir()
+	realPath = filepath.Join(dir, "real.key")
+	linkPath = filepath.Join(dir, "link.key")
+	if err := os.WriteFile(realPath, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := link(realPath, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	return realPath, linkPath
+}
+
+// TestConsumeKey_SymlinkConsumesRealFile guards against key reuse: renaming
+// over the symlink itself would leave the consumed bytes in the real file.
+func TestConsumeKey_SymlinkConsumesRealFile(t *testing.T) {
+	realPath, linkPath := writeLinkedKey(t, []byte("abcdef"), os.Symlink)
+
+	if _, _, err := ConsumeKey(linkPath, 4); err != nil {
+		t.Fatalf("ConsumeKey: %v", err)
+	}
+
+	got, err := os.ReadFile(realPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "ef" {
+		t.Errorf("real key file = %q, want %q", got, "ef")
+	}
+	info, err := os.Lstat(linkPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode()&fs.ModeSymlink == 0 {
+		t.Error("symlink was replaced by a regular file")
+	}
+}
+
+func TestConsumeKey_SymlinkFullConsumptionRemovesRealFile(t *testing.T) {
+	realPath, linkPath := writeLinkedKey(t, []byte("abcdef"), os.Symlink)
+
+	if _, _, err := ConsumeKey(linkPath, 6); err != nil {
+		t.Fatalf("ConsumeKey: %v", err)
+	}
+
+	if _, err := os.Stat(realPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Errorf("spent key file still exists (stat err = %v)", err)
+	}
+}
+
+// TestConsumeKey_RefusesHardLinkedKey: replacing one name of a hard-linked
+// file leaves the consumed bytes readable under the other name.
+func TestConsumeKey_RefusesHardLinkedKey(t *testing.T) {
+	realPath, linkPath := writeLinkedKey(t, []byte("abcdef"), os.Link)
+
+	for _, path := range []string{realPath, linkPath} {
+		_, _, err := ConsumeKey(path, 4)
+		if err == nil {
+			t.Fatalf("ConsumeKey(%s): expected error for hard-linked key", filepath.Base(path))
+		}
+		if !strings.Contains(err.Error(), "hard link") {
+			t.Errorf("ConsumeKey(%s): got %v, want a hard link error", filepath.Base(path), err)
+		}
+	}
+}
+
+// TestLockKey_SymlinkSharesLock verifies a key and a symlink to it contend for
+// one lock, so they cannot consume the same bytes concurrently.
+func TestLockKey_SymlinkSharesLock(t *testing.T) {
+	realPath, linkPath := writeLinkedKey(t, []byte("abcdef"), os.Symlink)
+
+	orig := lockTimeout
+	lockTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { lockTimeout = orig })
+
+	held, err := LockKey(realPath)
+	if err != nil {
+		t.Fatalf("LockKey(real): %v", err)
+	}
+	defer func() { _ = held.Unlock() }()
+
+	lk, err := LockKey(linkPath)
+	if err == nil {
+		_ = lk.Unlock()
+		t.Fatal("LockKey(link) succeeded while the real key was locked")
+	}
+	if !errors.Is(err, ErrKeyLocked) {
+		t.Errorf("LockKey(link) = %v, want ErrKeyLocked", err)
 	}
 }
